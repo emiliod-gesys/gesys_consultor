@@ -4,13 +4,20 @@ import { useChat } from "@ai-sdk/react";
 import { DefaultChatTransport, lastAssistantMessageIsCompleteWithApprovalResponses, type UIMessage } from "ai";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { clearConversation } from "@/app/actions";
+import {
+  MAX_ATTACHMENT_BYTES,
+  MAX_ATTACHMENT_TOTAL_BYTES,
+  MAX_ATTACHMENTS,
+  extensionOf,
+  fileKind,
+  typedFile,
+} from "@/lib/file-kinds";
 import { hostOf } from "@/lib/format";
+import { copyText } from "@/lib/prose";
 import type { ClientSummary, EnvironmentName, EnvironmentSummary } from "@/lib/types";
 import { environmentLabel } from "@/lib/types";
+import { Prose } from "@/components/prose";
 import { Button } from "@/components/ui";
-
-const ACCEPTED = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
-const MAX_IMAGE_BYTES = 1_200_000;
 
 type Attachment = {
   id: string;
@@ -77,19 +84,41 @@ export function ChatThread({
   }, []);
 
   function addFiles(incoming: File[]) {
-    const images = incoming.filter((file) => ACCEPTED.has(file.type));
-    const sized = images.filter((file) => file.size <= MAX_IMAGE_BYTES);
-    const room = Math.max(4 - attachmentsRef.current.length, 0);
-    if (images.length !== incoming.length) {
-      setNotice("Solo se pueden adjuntar imágenes PNG, JPEG, WEBP o GIF.");
-    } else if (sized.length !== images.length) {
-      setNotice("Cada imagen debe pesar menos de 1,2 MB.");
-    } else if (sized.length > room) {
-      setNotice("Puedes adjuntar hasta 4 imágenes.");
-    } else {
-      setNotice(null);
+    const accepted: File[] = [];
+    let nextNotice: string | null = null;
+    for (const file of incoming) {
+      const ext = extensionOf(file.name);
+      if (ext === "xls" || ext === "doc") {
+        nextNotice = "Ese formato es antiguo. Guárdalo como .xlsx o .docx.";
+        continue;
+      }
+      if (!fileKind(file.name, file.type)) {
+        nextNotice = "Adjunta una imagen, un PDF, un Excel (.xlsx), un Word (.docx) o un texto.";
+        continue;
+      }
+      if (file.size > MAX_ATTACHMENT_BYTES) {
+        nextNotice = "Cada archivo debe pesar menos de 1,2 MB.";
+        continue;
+      }
+      accepted.push(typedFile(file));
     }
-    const added = sized.slice(0, room).map((file) => ({
+    const room = Math.max(MAX_ATTACHMENTS - attachmentsRef.current.length, 0);
+    let bytes = attachmentsRef.current.reduce((sum, item) => sum + item.file.size, 0);
+    const sized: File[] = [];
+    for (const file of accepted) {
+      if (sized.length >= room) {
+        nextNotice = "Puedes adjuntar hasta 4 archivos.";
+        break;
+      }
+      if (bytes + file.size > MAX_ATTACHMENT_TOTAL_BYTES) {
+        nextNotice = "Los archivos juntos superan 2,5 MB.";
+        break;
+      }
+      sized.push(file);
+      bytes += file.size;
+    }
+    setNotice(nextNotice);
+    const added = sized.map((file) => ({
       id: crypto.randomUUID(),
       file,
       url: URL.createObjectURL(file),
@@ -114,7 +143,7 @@ export function ChatThread({
     for (const file of files) transfer.items.add(file);
     void sendMessage(
       {
-        text: text || "Revisa las imágenes adjuntas y relaciónalas con los datos de Odoo.",
+        text: text || "Revisa los archivos adjuntos.",
         files: transfer.files.length > 0 ? transfer.files : undefined,
       },
       { body: { clientId: client.id, environment, confirmProduction } },
@@ -141,8 +170,8 @@ export function ChatThread({
       <div className="flex min-h-0 flex-1 basis-0 flex-col gap-3 overflow-y-auto overscroll-contain pr-1" aria-live="polite">
         {messages.length === 0 ? (
           <p className="px-1 py-2 text-sm text-muted">
-            Pregunta sobre {environmentLabel(environment).toLowerCase()}. Pedidos, facturas, stock o una captura. La
-            respuesta sale de {hostOf(configured.baseUrl)}.
+            Pregunta sobre {environmentLabel(environment).toLowerCase()}. Puedes adjuntar una captura, un PDF, un
+            Excel o un Word. La respuesta sale de {hostOf(configured.baseUrl)}.
           </p>
         ) : null}
 
@@ -195,22 +224,31 @@ export function ChatThread({
         }}
       >
         {attachments.length > 0 ? (
-          <ul className="mb-3 flex flex-wrap gap-2">
-            {attachments.map((item) => (
-              <li key={item.id} className="relative">
-                {/* Las vistas previas salen de archivos locales del usuario. */}
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img src={item.url} alt={item.file.name} className="h-16 w-16 rounded-2xl object-cover" />
-                <button
-                  type="button"
-                  className="absolute -top-2 -right-2 flex size-6 items-center justify-center rounded-full bg-ink text-xs"
-                  aria-label={`Quitar ${item.file.name}`}
-                  onClick={() => removeAttachment(item.id)}
-                >
-                  ×
-                </button>
-              </li>
-            ))}
+          <ul className="mb-2 flex flex-wrap gap-2">
+            {attachments.map((item) => {
+              const image = item.file.type.startsWith("image/");
+              return (
+                <li key={item.id} className="relative">
+                  {image ? (
+                    // Las vistas previas salen de archivos locales del usuario.
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img src={item.url} alt={item.file.name} className="h-16 w-16 rounded-2xl object-cover" />
+                  ) : (
+                    <span className="flex h-10 max-w-48 items-center rounded-2xl border border-line bg-ink px-3 text-xs">
+                      <span className="truncate">{item.file.name}</span>
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    className="absolute -top-2 -right-2 flex size-6 items-center justify-center rounded-full bg-ink text-xs"
+                    aria-label={`Quitar ${item.file.name}`}
+                    onClick={() => removeAttachment(item.id)}
+                  >
+                    ×
+                  </button>
+                </li>
+              );
+            })}
           </ul>
         ) : null}
 
@@ -220,7 +258,7 @@ export function ChatThread({
             rows={1}
             className="max-h-28 min-h-11 w-full flex-1 resize-none rounded-2xl border border-line bg-ink px-3 py-2 text-base leading-6 text-paper outline-none placeholder:text-muted/70"
             value={input}
-            placeholder={environment === "production" ? "Pregunta sobre producción." : "Pregunta o pega una captura."}
+            placeholder={environment === "production" ? "Pregunta sobre producción." : "Pregunta o adjunta un archivo."}
             onChange={(event) => {
               setInput(event.target.value);
               const field = event.currentTarget;
@@ -242,7 +280,7 @@ export function ChatThread({
           />
           <div className="flex shrink-0 gap-1.5">
             <Button variant="ghost" className="px-3" onClick={() => fileRef.current?.click()}>
-              Imagen
+              Archivo
             </Button>
             {busy ? (
               <Button variant="steel" onClick={() => stop()}>
@@ -259,7 +297,7 @@ export function ChatThread({
           ref={fileRef}
           className="sr-only"
           type="file"
-          accept="image/png,image/jpeg,image/webp,image/gif"
+          accept="image/png,image/jpeg,image/webp,image/gif,.pdf,.xlsx,.csv,.docx,.txt,application/pdf,text/csv,text/plain"
           multiple
           onChange={(event) => {
             addFiles(Array.from(event.target.files ?? []));
@@ -268,7 +306,7 @@ export function ChatThread({
         />
         <div className="mt-1 flex items-center justify-between gap-3">
           <p className="text-[0.7rem] text-muted">
-            {modelReady ? "Hasta 4 imágenes." : "Falta GEMINI_API_KEY para responder."}
+            {modelReady ? "PDF, Excel, Word o imagen. Hasta 4." : "Falta GEMINI_API_KEY para responder."}
           </p>
           <button
             type="button"
@@ -300,7 +338,7 @@ export function ChatThread({
             Esta pregunta se enviará a la base de producción de {client.name} ({hostOf(configured.baseUrl)}). Si
             propone crear, borrar o publicar, verás otra autorización con el detalle antes de que ocurra.
           </p>
-          <p className="mt-3 line-clamp-4 text-sm">{input || "La consulta incluye imágenes."}</p>
+          <p className="mt-3 line-clamp-4 text-sm">{input || "La consulta incluye archivos."}</p>
           <div className="mt-5 flex flex-wrap gap-2">
             <Button variant="ghost" onClick={() => dialogRef.current?.close()}>
               Cancelar
@@ -329,10 +367,13 @@ function MessageView({ message }: { message: UIMessage }) {
       <div
         className={`rounded-2xl px-3 py-2.5 sm:px-4 sm:py-3 ${mine ? "max-w-[85%] bg-teal-deep text-paper" : "w-full bg-panel-2"}`}
       >
-        <p className="mb-1 text-[0.68rem] tracking-[0.16em] text-muted">{mine ? "TÚ" : "GESYS"}</p>
+        <div className="mb-1 flex items-center justify-between gap-2">
+          <p className="text-[0.68rem] tracking-[0.16em] text-muted">{mine ? "TÚ" : "GESYS"}</p>
+          {mine ? null : <CopyButton message={message} />}
+        </div>
         <div className="flex flex-col gap-2 text-[0.95rem] leading-6 sm:text-base sm:leading-7">
           {message.parts.map((part, index) => (
-            <PartView key={`${message.id}-${index}`} part={part} />
+            <PartView key={`${message.id}-${index}`} part={part} mine={mine} />
           ))}
         </div>
       </div>
@@ -340,9 +381,13 @@ function MessageView({ message }: { message: UIMessage }) {
   );
 }
 
-function PartView({ part }: { part: UIMessage["parts"][number] }) {
+function PartView({ part, mine }: { part: UIMessage["parts"][number]; mine: boolean }) {
   if (part.type === "text") {
-    return <p className="whitespace-pre-wrap break-words">{part.text}</p>;
+    if (mine) return <p className="whitespace-pre-wrap break-words">{part.text}</p>;
+    return <Prose text={part.text} />;
+  }
+  if (part.type === "file" && !part.mediaType?.startsWith("image/")) {
+    return <p className="text-sm text-muted">{part.filename || "Archivo adjunto"}</p>;
   }
   if (part.type === "file" && part.mediaType?.startsWith("image/") && part.url.startsWith("data:image/")) {
     return (
@@ -360,7 +405,9 @@ function PartView({ part }: { part: UIMessage["parts"][number] }) {
     return (
       <details className="text-sm text-muted">
         <summary>Razonamiento</summary>
-        <p className="mt-2 whitespace-pre-wrap">{text}</p>
+        <div className="mt-2">
+          <Prose text={text} />
+        </div>
       </details>
     );
   }
@@ -374,12 +421,33 @@ function ToolPart({ part }: { part: UIMessage["parts"][number] }) {
   const toolPart = part as {
     type: string;
     state?: string;
-    input?: { model?: string; resumen?: string; ids?: number[]; values?: Record<string, unknown> };
-    output?: { error?: string; count?: number; id?: number; deleted?: boolean; publishedBy?: string };
+    input?: {
+      model?: string;
+      resumen?: string;
+      ids?: number[];
+      values?: Record<string, unknown>;
+      formato?: "pdf" | "xlsx" | "docx";
+      nombre?: string;
+      titulo?: string;
+      introduccion?: string;
+      secciones?: { titulo?: string; lineas: string[] }[];
+      tabla?: { titulo?: string; columnas: string[]; filas: string[][] };
+    };
+    output?: { error?: string; count?: number; id?: number; deleted?: boolean; publishedBy?: string; ok?: boolean };
     errorText?: string;
     approval?: { id: string; isAutomatic?: boolean; approved?: boolean; requestReason?: string };
   };
   const name = part.type.slice("tool-".length);
+  if (name === "entregar_archivo") {
+    if (toolPart.state === "output-available" && toolPart.output?.ok && toolPart.input?.formato && toolPart.input.titulo) {
+      return <DocumentCard input={toolPart.input} />;
+    }
+    return (
+      <p className="rounded-2xl border border-line px-3 py-2 text-xs text-muted">
+        {toolPart.errorText || toolPart.output?.error ? "No se pudo preparar el archivo." : "Preparando el archivo…"}
+      </p>
+    );
+  }
   const mutating = name === "odoo_create" || name === "odoo_unlink" || name === "odoo_publish";
   const waiting = toolPart.state === "approval-requested" && toolPart.approval && !toolPart.approval.isAutomatic;
   if (mutating && waiting) {
@@ -433,9 +501,105 @@ function toolLabel(type: string): string {
       return "borrar";
     case "odoo_publish":
       return "publicar";
+    case "entregar_archivo":
+      return "archivo";
     default:
       return "Odoo";
   }
+}
+
+function CopyButton({ message }: { message: UIMessage }) {
+  const [copied, setCopied] = useState(false);
+  const text = messagePlain(message);
+  if (!text) return null;
+  return (
+    <button
+      type="button"
+      className="text-[0.7rem] text-muted underline-offset-2 hover:underline"
+      onClick={() => {
+        void navigator.clipboard.writeText(text).then(
+          () => {
+            setCopied(true);
+            window.setTimeout(() => setCopied(false), 1600);
+          },
+          () => undefined,
+        );
+      }}
+    >
+      {copied ? "Copiado" : "Copiar"}
+    </button>
+  );
+}
+
+function messagePlain(message: UIMessage): string {
+  const chunks: string[] = [];
+  for (const part of message.parts) {
+    if (part.type === "text" && part.text.trim()) chunks.push(copyText(part.text));
+    if (part.type === "tool-entregar_archivo") {
+      const input = (part as { input?: { titulo?: string; formato?: string } }).input;
+      if (input?.titulo) chunks.push(`Archivo ${input.formato ?? ""}: ${input.titulo}`.replace("  ", " "));
+    }
+  }
+  return chunks.join("\n\n").trim();
+}
+
+function DocumentCard({
+  input,
+}: {
+  input: {
+    formato?: "pdf" | "xlsx" | "docx";
+    nombre?: string;
+    titulo?: string;
+    introduccion?: string;
+    secciones?: { titulo?: string; lineas: string[] }[];
+    tabla?: { titulo?: string; columnas: string[]; filas: string[][] };
+  };
+}) {
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState<string | null>(null);
+  const formato = input.formato ?? "pdf";
+  const label = formato === "xlsx" ? "Excel" : formato === "docx" ? "Word" : "PDF";
+  return (
+    <div className="rounded-2xl border border-teal/40 bg-ink px-3 py-3">
+      <p className="text-[0.68rem] tracking-[0.16em] text-teal">{label}</p>
+      <p className="mt-1 text-sm">{input.titulo}</p>
+      <Button
+        className="mt-3"
+        disabled={busy}
+        onClick={() => {
+          setBusy(true);
+          setFailed(null);
+          void fetch("/api/documento", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(input),
+          })
+            .then(async (response) => {
+              if (!response.ok) {
+                setFailed(await response.text());
+                return;
+              }
+              const blob = await response.blob();
+              const url = URL.createObjectURL(blob);
+              const link = document.createElement("a");
+              const header = response.headers.get("content-disposition") ?? "";
+              const named = /filename="([^"]+)"/.exec(header)?.[1];
+              link.href = url;
+              link.download = named || `${input.nombre || "informe"}.${formato}`;
+              document.body.appendChild(link);
+              link.click();
+              link.remove();
+              URL.revokeObjectURL(url);
+            })
+            .catch(() => setFailed("No se pudo descargar el archivo."))
+            .finally(() => setBusy(false));
+        }}
+      >
+        {busy ? "Preparando…" : `Descargar ${label}`}
+      </Button>
+      {failed ? <p className="mt-2 text-xs text-danger">{failed}</p> : null}
+    </div>
+  );
 }
 
 function findPendingApproval(messages: UIMessage[]): { id: string; reason: string } | null {

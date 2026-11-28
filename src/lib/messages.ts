@@ -1,9 +1,14 @@
 import type { UIMessage } from "ai";
+import {
+  MAX_ATTACHMENT_BYTES,
+  MAX_ATTACHMENT_TOTAL_BYTES,
+  MAX_ATTACHMENTS,
+  fileKind,
+  mediaTypeFor,
+} from "./file-kinds";
+import { decodeDataUrl, textFromOfficeFile } from "./office-text";
 
-const MAX_IMAGE_CHARS = 1_600_000;
-const MAX_IMAGES = 4;
-
-export function prepareMessagesForModel(messages: UIMessage[]): UIMessage[] {
+export async function prepareMessagesForModel(messages: UIMessage[]): Promise<UIMessage[]> {
   if (!Array.isArray(messages) || messages.length === 0) {
     throw new Error("Escribe una consulta.");
   }
@@ -21,31 +26,46 @@ export function prepareMessagesForModel(messages: UIMessage[]): UIMessage[] {
   }
   if (lastUserIndex < 0) throw new Error("Escribe una consulta.");
 
-  let images = 0;
-  return recent.map((message, index) => {
+  let files = 0;
+  let totalBytes = 0;
+  const prepared: UIMessage[] = [];
+  for (let index = 0; index < recent.length; index += 1) {
+    const message = recent[index];
+    if (!message) continue;
     const parts: UIMessage["parts"] = [];
     for (const part of message.parts) {
       if (part.type !== "file") {
         parts.push(part);
         continue;
       }
+      const name = part.filename?.trim() || "archivo";
       if (index !== lastUserIndex) {
-        parts.push({ type: "text", text: "[Imagen adjunta en un mensaje anterior]" });
+        parts.push({ type: "text", text: `[Archivo adjunto en un mensaje anterior: ${name}]` });
         continue;
       }
-      images += 1;
-      if (images > MAX_IMAGES) throw new Error("Puedes adjuntar hasta 4 imágenes.");
-      if (!part.mediaType?.startsWith("image/")) throw new Error("Solo se aceptan imágenes.");
-      if (!part.url?.startsWith("data:image/")) {
-        throw new Error("La imagen tiene que ir adjunta al mensaje.");
+      files += 1;
+      if (files > MAX_ATTACHMENTS) throw new Error("Puedes adjuntar hasta 4 archivos.");
+      const kind = fileKind(name, part.mediaType ?? "");
+      if (!kind) {
+        throw new Error("Adjunta una imagen, un PDF, un Excel (.xlsx), un Word (.docx) o un texto.");
       }
-      if (part.url.length > MAX_IMAGE_CHARS) {
-        throw new Error("Una imagen supera el tamaño permitido (1,2 MB).");
+      const decoded = decodeDataUrl(part.url ?? "");
+      if (!decoded) throw new Error("El archivo tiene que ir adjunto al mensaje.");
+      if (decoded.bytes.length > MAX_ATTACHMENT_BYTES) throw new Error("Un archivo supera 1,2 MB.");
+      totalBytes += decoded.bytes.length;
+      if (totalBytes > MAX_ATTACHMENT_TOTAL_BYTES) throw new Error("Los archivos juntos superan 2,5 MB.");
+      if (kind === "image" || kind === "pdf") {
+        const mediaType = mediaTypeFor(name, part.mediaType || decoded.mediaType) ?? decoded.mediaType;
+        parts.push({ ...part, mediaType, filename: name });
+        continue;
       }
-      parts.push(part);
+      const extracted = await textFromOfficeFile(name, part.mediaType || decoded.mediaType, decoded.bytes);
+      if (!extracted) throw new Error(`No pude leer ${name}.`);
+      parts.push({ type: "text", text: `Archivo adjunto ${name}:\n${extracted}` });
     }
-    return { ...message, parts };
-  });
+    prepared.push({ ...message, parts });
+  }
+  return prepared;
 }
 
 export function messagesForStorage(messages: UIMessage[]): UIMessage[] {
@@ -57,7 +77,7 @@ export function messagesForStorage(messages: UIMessage[]): UIMessage[] {
         continue;
       }
       const name = part.filename ? `: ${part.filename}` : "";
-      parts.push({ type: "text", text: `[Imagen adjunta${name}]` });
+      parts.push({ type: "text", text: `[Archivo adjunto${name}]` });
     }
     return { ...message, parts };
   });
