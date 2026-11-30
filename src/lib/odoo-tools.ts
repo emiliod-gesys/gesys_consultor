@@ -117,7 +117,7 @@ type PlanQuery = {
   model: string;
   domain?: unknown[];
   sumar: string[];
-  multiplicar?: [string, string];
+  multiplicar?: string[];
   etiqueta?: string;
 };
 
@@ -164,7 +164,9 @@ async function scanPlanQuery(session: OdooSession, consulta: PlanQuery): Promise
     mayores: [],
     revisar: [],
   };
-  const measures = [...new Set([...consulta.sumar, ...(consulta.multiplicar ?? [])])];
+  const pair: [string, string] | null =
+    consulta.multiplicar?.length === 2 ? [consulta.multiplicar[0], consulta.multiplicar[1]] : null;
+  const measures = [...new Set([...consulta.sumar, ...(pair ?? [])])];
   if (measures.some((field) => SENSITIVE_KEY.test(field)) || (consulta.etiqueta && SENSITIVE_KEY.test(consulta.etiqueta))) {
     return { ...empty, error: "La consulta pide un campo sensible." };
   }
@@ -206,8 +208,8 @@ async function scanPlanQuery(session: OdooSession, consulta: PlanQuery): Promise
           sumas[field] += value;
         }
       }
-      const line = consulta.multiplicar ? numbers[consulta.multiplicar[0]] * numbers[consulta.multiplicar[1]] : numbers[measures[0]] ?? 0;
-      if (consulta.multiplicar) product += line;
+      const line = pair ? numbers[pair[0]] * numbers[pair[1]] : numbers[measures[0]] ?? 0;
+      if (pair) product += line;
       const nombre = planLabel(row, consulta.etiqueta);
       if (nombre) {
         mayores.push({ nombre, valor: round4(line) });
@@ -234,7 +236,7 @@ async function scanPlanQuery(session: OdooSession, consulta: PlanQuery): Promise
     filas,
     completo,
     sumas: rounded,
-    multiplicacion: consulta.multiplicar ? { campos: consulta.multiplicar, total: round4(product) } : null,
+    multiplicacion: pair ? { campos: pair, total: round4(product) } : null,
     mayores,
     revisar: [...revisar],
   };
@@ -385,9 +387,11 @@ export function createOdooTools(session: OdooSession) {
               domain,
               sumar: z.array(measureName).min(1).max(6).describe("Campos numéricos que hay que sumar."),
               multiplicar: z
-                .tuple([measureName, measureName])
+                .array(measureName)
+                .min(2)
+                .max(2)
                 .optional()
-                .describe("Dos campos cuyo producto se suma fila por fila."),
+                .describe("Dos campos cuyo producto se suma fila por fila. Primero la cantidad y después el costo."),
               etiqueta: measureName.optional().describe("Campo de texto para nombrar las filas de mayor valor, por ejemplo name."),
             }),
           )
