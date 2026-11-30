@@ -426,6 +426,7 @@ function ToolPart({ part }: { part: UIMessage["parts"][number] }) {
       resumen?: string;
       ids?: number[];
       values?: Record<string, unknown>;
+      consultas?: { titulo?: string; model?: string }[];
       formato?: "pdf" | "xlsx" | "docx";
       nombre?: string;
       titulo?: string;
@@ -433,7 +434,15 @@ function ToolPart({ part }: { part: UIMessage["parts"][number] }) {
       secciones?: { titulo?: string; lineas: string[] }[];
       tabla?: { titulo?: string; columnas: string[]; filas: string[][] };
     };
-    output?: { error?: string; count?: number; id?: number; deleted?: boolean; publishedBy?: string; ok?: boolean };
+    output?: {
+      error?: string;
+      count?: number;
+      id?: number;
+      deleted?: boolean;
+      publishedBy?: string;
+      ok?: boolean;
+      consultas?: { filas?: number; completo?: boolean }[];
+    };
     errorText?: string;
     approval?: { id: string; isAutomatic?: boolean; approved?: boolean; requestReason?: string };
   };
@@ -466,9 +475,17 @@ function ToolPart({ part }: { part: UIMessage["parts"][number] }) {
   }
   const label = toolLabel(part.type);
   const model = toolPart.input?.model;
+  const planTitles = toolPart.input?.consultas
+    ?.map((item) => item.titulo)
+    .filter((item): item is string => Boolean(item))
+    .slice(0, 2)
+    .join(" · ");
+  const planRows = toolPart.output?.consultas?.reduce((sum, item) => sum + (item.filas ?? 0), 0);
+  const planPartial = toolPart.output?.consultas?.some((item) => item.completo === false);
   const detail =
     toolPart.errorText ||
     toolPart.output?.error ||
+    (toolPart.output?.consultas ? `${planRows ?? 0} filas${planPartial ? ", parcial" : ""}` : "") ||
     (typeof toolPart.output?.count === "number" ? `${toolPart.output.count} filas` : "") ||
     (typeof toolPart.output?.id === "number" ? `id ${toolPart.output.id}` : "") ||
     (toolPart.output?.deleted ? "borrado" : "") ||
@@ -478,6 +495,7 @@ function ToolPart({ part }: { part: UIMessage["parts"][number] }) {
     <p className="rounded-2xl border border-line px-3 py-2 text-xs leading-5 text-muted">
       {running ? "Consultando" : mutating ? "Cambio" : "Consulta"} · {label}
       {model ? ` · ${model}` : ""}
+      {!model && planTitles ? ` · ${planTitles}` : ""}
       {detail ? ` · ${detail}` : ""}
     </p>
   );
@@ -495,6 +513,8 @@ function toolLabel(type: string): string {
       return "lectura";
     case "odoo_read":
       return "ids";
+    case "odoo_plan":
+      return "plan";
     case "odoo_create":
       return "crear";
     case "odoo_unlink":
@@ -626,8 +646,13 @@ function findPendingApproval(messages: UIMessage[]): { id: string; reason: strin
 
 function readableError(error: Error): string {
   const message = error.message.trim();
-  if (!message || message.startsWith("<") || message === "Failed to fetch the response.") {
-    return "No se pudo completar la consulta.";
+  if (
+    !message ||
+    message.startsWith("<") ||
+    message === "Failed to fetch the response." ||
+    message === "An error occurred."
+  ) {
+    return "No se pudo completar la consulta. Si se repite, empieza una conversación nueva.";
   }
   return message.slice(0, 500);
 }

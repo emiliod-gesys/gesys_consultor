@@ -28,6 +28,19 @@ function approvalSecret(): string {
   return secret;
 }
 
+function streamError(error: unknown): string {
+  const name = error instanceof Error ? error.name : "";
+  const detail = error instanceof Error ? error.message : "";
+  console.error("consulta", `${name} ${detail}`.trim().slice(0, 300));
+  if (name === "AI_MissingToolResultsError") {
+    return "La consulta anterior quedó incompleta. Pregunta otra vez o empieza una conversación nueva.";
+  }
+  if (/timed out|timeout/i.test(`${name} ${detail}`)) {
+    return "La consulta tardó demasiado. Prueba con una pregunta más concreta.";
+  }
+  return "No se pudo completar la consulta.";
+}
+
 function text(message: string, status: number): Response {
   return new Response(message, {
     status,
@@ -67,6 +80,8 @@ function instructions(input: {
     "Ordena lo que encuentres por impacto: operación detenida, dinero, datos incoherentes.",
     "Si no conoces el campo, llama primero a odoo_fields o a odoo_models.",
     "Pide pocos campos. No pidas datas, contraseñas ni claves.",
+    "Si la cifra depende de muchos registros, llama una sola vez a odoo_plan. El servidor recorre todas las filas y devuelve los totales. Puedes juntar hasta 4 consultas en ese plan, por ejemplo el inventario y la cuenta del balance.",
+    "Para el valor de las existencias, en el plan suma la cantidad y el costo y pide multiplicar esos dos campos. Compara ese total con el saldo de la cuenta de inventario. Si completo viene en falso, di que el total está cortado y cuántas filas entraron.",
     input.environment === "production"
       ? "Estás en producción: acota cada búsqueda al mínimo necesario."
       : "Estás en la base de pruebas.",
@@ -152,7 +167,10 @@ export async function POST(request: Request) {
         username: loaded.credentials.username,
         version: session.version,
       }),
-      messages: await convertToModelMessages(validated),
+      messages: await convertToModelMessages(validated, {
+        tools,
+        ignoreIncompleteToolCalls: true,
+      }),
       tools,
       toolApproval: ({ toolCall }) => {
         if (toolCall.dynamic) {
@@ -161,13 +179,14 @@ export async function POST(request: Request) {
         return mutationApproval(toolCall.toolName, toolCall.input);
       },
       experimental_toolApprovalSecret: approvalSecret(),
-      stopWhen: isStepCount(12),
+      stopWhen: isStepCount(16),
     });
 
     return createUIMessageStreamResponse({
       stream: toUIMessageStream({
         stream: result.stream,
         originalMessages: prepared,
+        onError: streamError,
         onEnd: async ({ messages }) => {
           try {
             await saveTranscript(clientId, environment, messagesForStorage(messages));

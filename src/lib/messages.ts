@@ -8,6 +8,34 @@ import {
 } from "./file-kinds";
 import { decodeDataUrl, textFromOfficeFile } from "./office-text";
 
+const FINISHED_TOOL = new Set([
+  "output-available",
+  "output-error",
+  "output-denied",
+  "approval-requested",
+  "approval-responded",
+]);
+
+export function settleInterruptedTools(messages: UIMessage[]): UIMessage[] {
+  return messages.map((message) => {
+    const parts: UIMessage["parts"] = [];
+    let interrupted = false;
+    for (const part of message.parts) {
+      const tool = part.type.startsWith("tool-") || part.type === "dynamic-tool";
+      const state = tool && "state" in part ? String(part.state) : "";
+      if (tool && !FINISHED_TOOL.has(state)) {
+        interrupted = true;
+        continue;
+      }
+      parts.push(part);
+    }
+    if (interrupted) {
+      parts.push({ type: "text", text: "La consulta anterior se interrumpió antes de terminar." });
+    }
+    return { ...message, parts };
+  });
+}
+
 export async function prepareMessagesForModel(messages: UIMessage[]): Promise<UIMessage[]> {
   if (!Array.isArray(messages) || messages.length === 0) {
     throw new Error("Escribe una consulta.");
@@ -16,7 +44,7 @@ export async function prepareMessagesForModel(messages: UIMessage[]): Promise<UI
     throw new Error("La conversación es demasiado larga. Empieza una nueva.");
   }
 
-  const recent = messages.slice(-24);
+  const recent = settleInterruptedTools(messages).slice(-24);
   let lastUserIndex = -1;
   for (let index = recent.length - 1; index >= 0; index -= 1) {
     if (recent[index]?.role === "user") {

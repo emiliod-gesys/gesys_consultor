@@ -71,6 +71,15 @@ const resumen = z
   .describe("Frase corta, en español, de lo que va a ocurrir. La persona la verá antes de autorizar.");
 
 const ids = z.array(z.number().int().positive()).min(1).max(20);
+const readIds = z.array(z.number().int().positive()).min(1).max(200);
+const READ_CHUNK = 80;
+const PLAN_PAGE = 400;
+const PLAN_MAX_ROWS = 20_000;
+const PLAN_SAMPLE = 8;
+const measureName = z
+  .string()
+  .regex(/^[A-Za-z_][A-Za-z0-9_]*$/)
+  .max(64);
 
 function previewValues(values: Record<string, unknown>): string {
   return Object.entries(values)
@@ -101,6 +110,134 @@ const MUTATION_TOOLS = new Set(["odoo_create", "odoo_unlink", "odoo_publish"]);
 export function mutationApproval(toolName: string, input: unknown) {
   if (!MUTATION_TOOLS.has(toolName)) return undefined;
   return { type: "user-approval" as const, reason: describeMutation(toolName, input) };
+}
+
+type PlanQuery = {
+  titulo: string;
+  model: string;
+  domain?: unknown[];
+  sumar: string[];
+  multiplicar?: [string, string];
+  etiqueta?: string;
+};
+
+type PlanReport = {
+  ok: boolean;
+  titulo: string;
+  model: string;
+  filas: number;
+  completo: boolean;
+  sumas: Record<string, number>;
+  multiplicacion: { campos: [string, string]; total: number } | null;
+  mayores: { nombre: string; valor: number }[];
+  revisar: string[];
+  error?: string;
+};
+
+function planNumber(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (value === false || value == null) return 0;
+  if (typeof value === "string" && /^-?\d+(\.\d+)?$/.test(value.trim())) return Number(value);
+  return null;
+}
+
+function round4(value: number): number {
+  return Math.round(value * 10_000) / 10_000;
+}
+
+function planLabel(row: Record<string, unknown>, etiqueta: string | undefined): string {
+  const chosen = etiqueta ? row[etiqueta] : (row.display_name ?? row.name);
+  if (typeof chosen === "string" && chosen.trim()) return chosen.trim().slice(0, 80);
+  if (Array.isArray(chosen) && typeof chosen[1] === "string") return chosen[1].trim().slice(0, 80);
+  return "";
+}
+
+async function scanPlanQuery(session: OdooSession, consulta: PlanQuery): Promise<PlanReport> {
+  const empty: PlanReport = {
+    ok: false,
+    titulo: consulta.titulo,
+    model: consulta.model,
+    filas: 0,
+    completo: false,
+    sumas: {},
+    multiplicacion: null,
+    mayores: [],
+    revisar: [],
+  };
+  const measures = [...new Set([...consulta.sumar, ...(consulta.multiplicar ?? [])])];
+  if (measures.some((field) => SENSITIVE_KEY.test(field)) || (consulta.etiqueta && SENSITIVE_KEY.test(consulta.etiqueta))) {
+    return { ...empty, error: "La consulta pide un campo sensible." };
+  }
+
+  const sumas: Record<string, number> = {};
+  for (const field of measures) sumas[field] = 0;
+  let product = 0;
+  let filas = 0;
+  let offset = 0;
+  let completo = true;
+  const revisar = new Set<string>();
+  const mayores: { nombre: string; valor: number }[] = [];
+  const requested = [...new Set(["id", ...measures, consulta.etiqueta ?? "display_name"])];
+
+  while (offset < PLAN_MAX_ROWS) {
+    const limit = Math.min(PLAN_PAGE, PLAN_MAX_ROWS - offset);
+    const response = await run(session, () =>
+      session.execute(consulta.model, "search_read", [consulta.domain ?? []], {
+        fields: requested,
+        limit,
+        offset,
+        order: "id",
+      }),
+    );
+    if (!response.ok) return { ...empty, filas, error: response.error };
+    if (!Array.isArray(response.result)) return { ...empty, filas, error: "Odoo no devolvió una lista." };
+
+    for (const item of response.result) {
+      if (!item || typeof item !== "object") continue;
+      const row = item as Record<string, unknown>;
+      const numbers: Record<string, number> = {};
+      for (const field of measures) {
+        const value = planNumber(row[field]);
+        if (value === null) {
+          revisar.add(field);
+          numbers[field] = 0;
+        } else {
+          numbers[field] = value;
+          sumas[field] += value;
+        }
+      }
+      const line = consulta.multiplicar ? numbers[consulta.multiplicar[0]] * numbers[consulta.multiplicar[1]] : numbers[measures[0]] ?? 0;
+      if (consulta.multiplicar) product += line;
+      const nombre = planLabel(row, consulta.etiqueta);
+      if (nombre) {
+        mayores.push({ nombre, valor: round4(line) });
+        mayores.sort((left, right) => right.valor - left.valor);
+        if (mayores.length > PLAN_SAMPLE) mayores.length = PLAN_SAMPLE;
+      }
+      filas += 1;
+    }
+
+    offset += response.result.length;
+    if (response.result.length < limit) break;
+    if (offset >= PLAN_MAX_ROWS) {
+      completo = false;
+      break;
+    }
+  }
+
+  const rounded: Record<string, number> = {};
+  for (const [field, value] of Object.entries(sumas)) rounded[field] = round4(value);
+  return {
+    ok: true,
+    titulo: consulta.titulo,
+    model: consulta.model,
+    filas,
+    completo,
+    sumas: rounded,
+    multiplicacion: consulta.multiplicar ? { campos: consulta.multiplicar, total: round4(product) } : null,
+    mayores,
+    revisar: [...revisar],
+  };
 }
 
 async function run(session: OdooSession, task: () => Promise<unknown>) {
@@ -185,18 +322,18 @@ export function createOdooTools(session: OdooSession) {
     }),
     odoo_search_read: tool({
       description:
-        "Lee registros de un modelo. Si omites fields, solo devuelve id y display_name. Un dominio vacío queda limitado a 10 filas.",
+        "Lee registros de un modelo. Si omites fields, solo devuelve id y display_name. Un dominio vacío queda limitado a 10 filas. Con dominio puedes pedir hasta 200 filas; si hay más, repite con offset.",
       inputSchema: z.object({
         model: modelName,
         domain,
         fields,
-        limit: z.number().int().min(1).max(80).optional(),
+        limit: z.number().int().min(1).max(200).optional(),
         offset: z.number().int().min(0).max(5000).optional(),
         order: z.string().max(80).optional().describe('Orden de Odoo, por ejemplo "date_order desc".'),
       }),
       execute: async ({ model, domain: recordDomain, fields: fieldNames, limit, offset, order }) => {
         const activeDomain = recordDomain ?? [];
-        const activeLimit = activeDomain.length === 0 ? Math.min(limit ?? 10, 10) : (limit ?? 20);
+        const activeLimit = activeDomain.length === 0 ? Math.min(limit ?? 10, 10) : Math.min(limit ?? 80, 200);
         const response = await run(session, () =>
           session.execute(model, "search_read", [activeDomain], {
             fields: fieldNames && fieldNames.length > 0 ? fieldNames : ["id", "display_name"],
@@ -217,21 +354,58 @@ export function createOdooTools(session: OdooSession) {
       },
     }),
     odoo_read: tool({
-      description: "Lee registros concretos por id numérico.",
+      description:
+        "Lee registros concretos por id numérico. Acepta hasta 200 ids. Para un total de muchas filas usa odoo_plan.",
       inputSchema: z.object({
         model: modelName,
-        ids: z.array(z.number().int().positive()).min(1).max(40),
+        ids: readIds,
         fields,
       }),
-      execute: async ({ model, ids, fields: fieldNames }) => {
-        const response = await run(session, () =>
-          session.execute(model, "read", [ids], {
-            fields: fieldNames && fieldNames.length > 0 ? fieldNames : ["id", "display_name"],
-          }),
-        );
-        if (!response.ok) return response;
-        const records = Array.isArray(response.result) ? response.result : [];
+      execute: async ({ model, ids: recordIds, fields: fieldNames }) => {
+        const records: unknown[] = [];
+        const requested = fieldNames && fieldNames.length > 0 ? fieldNames : ["id", "display_name"];
+        for (let start = 0; start < recordIds.length; start += READ_CHUNK) {
+          const slice = recordIds.slice(start, start + READ_CHUNK);
+          const response = await run(session, () => session.execute(model, "read", [slice], { fields: requested }));
+          if (!response.ok) return response;
+          if (Array.isArray(response.result)) records.push(...response.result);
+        }
         return { ok: true, model, count: records.length, records: bound(records) };
+      },
+    }),
+    odoo_plan: tool({
+      description:
+        "Recorre todas las filas de hasta 4 consultas y devuelve solo los totales. Cada consulta suma los campos indicados. Si pides multiplicar, también suma el producto de esos dos campos en cada fila, por ejemplo cantidad por costo. No devuelve el listado. Si una consulta pasa de 20000 filas, el total queda parcial y completo viene en falso. Úsalo para inventarios, saldos y cualquier cifra que dependa de muchos registros.",
+      inputSchema: z.object({
+        consultas: z
+          .array(
+            z.object({
+              titulo: z.string().trim().min(3).max(80).describe("Nombre corto de esta parte del plan, en español."),
+              model: modelName,
+              domain,
+              sumar: z.array(measureName).min(1).max(6).describe("Campos numéricos que hay que sumar."),
+              multiplicar: z
+                .tuple([measureName, measureName])
+                .optional()
+                .describe("Dos campos cuyo producto se suma fila por fila."),
+              etiqueta: measureName.optional().describe("Campo de texto para nombrar las filas de mayor valor, por ejemplo name."),
+            }),
+          )
+          .min(1)
+          .max(4),
+      }),
+      execute: async ({ consultas }) => {
+        const reports = [];
+        for (const consulta of consultas) {
+          const report = await scanPlanQuery(session, consulta);
+          reports.push(report);
+          if (!report.ok) break;
+        }
+        return {
+          ok: reports.every((item) => item.ok),
+          completo: reports.every((item) => item.ok && item.completo),
+          consultas: reports,
+        };
       },
     }),
     odoo_create: tool({
