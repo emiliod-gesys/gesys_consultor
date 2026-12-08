@@ -100,12 +100,15 @@ export function describeMutation(name: string, input: unknown): string {
   if (name === "odoo_create" && data.values && typeof data.values === "object") {
     return `${phrase} Creará un registro en ${model}: ${previewValues(data.values as Record<string, unknown>)}.`;
   }
+  if (name === "odoo_write" && data.values && typeof data.values === "object") {
+    return `${phrase} Editará en ${model} los ids ${idList}: ${previewValues(data.values as Record<string, unknown>)}.`;
+  }
   if (name === "odoo_unlink") return `${phrase} Borrará en ${model} los ids ${idList}.`;
   if (name === "odoo_publish") return `${phrase} Publicará en ${model} los ids ${idList}.`;
   return phrase;
 }
 
-const MUTATION_TOOLS = new Set(["odoo_create", "odoo_unlink", "odoo_publish"]);
+const MUTATION_TOOLS = new Set(["odoo_create", "odoo_write", "odoo_unlink", "odoo_publish"]);
 
 export function mutationApproval(toolName: string, input: unknown) {
   if (!MUTATION_TOOLS.has(toolName)) return undefined;
@@ -425,6 +428,21 @@ export function createOdooTools(session: OdooSession) {
         if (!response.ok) return response;
         const id = typeof response.result === "number" ? response.result : null;
         return { ok: true, model, id, created: id !== null };
+      },
+    }),
+    odoo_write: tool({
+      description:
+        "Edita registros que ya existen. Sirve para usuarios, grupos, permisos y cualquier otro modelo. No ocurre hasta que la persona autorice el resumen. Confirma antes los ids con una lectura. Un many2one va como id numérico. Para agregar un many2many, como un grupo de usuario, envía [[4, id]]. Para quitarlo, [[3, id]]. No reemplaces la lista completa.",
+      inputSchema: z.object({
+        model: modelName,
+        ids,
+        values: recordValues.describe("Valores que se escribirán en todos los ids. Un many2one va como id numérico."),
+        resumen,
+      }),
+      execute: async ({ model, ids: recordIds, values }) => {
+        const response = await run(session, () => session.execute(model, "write", [recordIds, values], {}));
+        if (!response.ok) return response;
+        return { ok: true, model, ids: recordIds, updated: response.result === true };
       },
     }),
     odoo_unlink: tool({

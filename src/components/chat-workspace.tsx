@@ -51,7 +51,7 @@ export function ChatWorkspace({
 
       {environment === "production" && configured ? (
         <p className="shrink-0 truncate rounded-full border border-steel/40 bg-steel-deep px-3 py-1.5 text-xs text-steel" role="status">
-          Producción · {hostOf(configured.baseUrl)}. Crear, borrar o publicar pide autorización.
+          Producción · {hostOf(configured.baseUrl)}. Crear, editar, borrar o publicar pide autorización.
         </p>
       ) : null}
 

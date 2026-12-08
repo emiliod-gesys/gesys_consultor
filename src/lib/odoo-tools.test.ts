@@ -28,6 +28,14 @@ test("crear, borrar y publicar describen el cambio y piden autorización", () =>
   assert.match(description, /name="Panavisión"/);
   assert.equal(mutationApproval("odoo_search_read", create), undefined);
   assert.equal(mutationApproval("odoo_unlink", { model: "sale.order", ids: [4], resumen: "Borrar el pedido 4." })?.type, "user-approval");
+  const write = {
+    model: "res.users",
+    ids: [6],
+    values: { groups_id: [[4, 15]] },
+    resumen: "Agregar Permisos de acceso al usuario conta6.",
+  };
+  assert.match(describeMutation("odoo_write", write), /groups_id/);
+  assert.equal(mutationApproval("odoo_write", write)?.type, "user-approval");
 });
 
 test("crear llama a Odoo con el método create", async () => {
@@ -47,6 +55,32 @@ test("crear llama a Odoo con el método create", async () => {
   assert.deepEqual(calls, ["create"]);
   assert.equal(result.ok, true);
   if (result.ok) assert.equal(result.id, 17);
+});
+
+test("editar llama a Odoo con el método write", async () => {
+  const calls: { method: string; args: unknown[] }[] = [];
+  const tools = createOdooTools({
+    version: "test",
+    uid: 1,
+    execute: async (_model, method, args) => {
+      calls.push({ method, args });
+      return true;
+    },
+  });
+  const result = await tools.odoo_write.execute!(
+    {
+      model: "res.users",
+      ids: [6],
+      values: { groups_id: [[4, 15]] },
+      resumen: "Agregar Permisos de acceso al usuario conta6.",
+    },
+    { toolCallId: "call-write", messages: [], abortSignal: new AbortController().signal },
+  );
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]?.method, "write");
+  assert.deepEqual(calls[0]?.args, [[6], { groups_id: [[4, 15]] }]);
+  assert.equal(result.ok, true);
+  if (result.ok) assert.equal(result.updated, true);
 });
 
 test("leer más de 40 productos no se rechaza y parte la consulta", async () => {

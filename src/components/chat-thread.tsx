@@ -336,7 +336,7 @@ export function ChatThread({
           <h2 id="production-confirm-title" className="font-display text-3xl">Confirmar consulta en producción</h2>
           <p className="mt-3 text-sm text-muted">
             Esta pregunta se enviará a la base de producción de {client.name} ({hostOf(configured.baseUrl)}). Si
-            propone crear, borrar o publicar, verás otra autorización con el detalle antes de que ocurra.
+            propone crear, editar, borrar o publicar, verás otra autorización con el detalle antes de que ocurra.
           </p>
           <p className="mt-3 line-clamp-4 text-sm">{input || "La consulta incluye archivos."}</p>
           <div className="mt-5 flex flex-wrap gap-2">
@@ -440,6 +440,7 @@ function ToolPart({ part }: { part: UIMessage["parts"][number] }) {
       id?: number;
       deleted?: boolean;
       publishedBy?: string;
+      updated?: boolean;
       ok?: boolean;
       consultas?: { filas?: number; completo?: boolean }[];
     };
@@ -457,7 +458,7 @@ function ToolPart({ part }: { part: UIMessage["parts"][number] }) {
       </p>
     );
   }
-  const mutating = name === "odoo_create" || name === "odoo_unlink" || name === "odoo_publish";
+  const mutating = name === "odoo_create" || name === "odoo_write" || name === "odoo_unlink" || name === "odoo_publish";
   const waiting = toolPart.state === "approval-requested" && toolPart.approval && !toolPart.approval.isAutomatic;
   if (mutating && waiting) {
     return (
@@ -489,6 +490,7 @@ function ToolPart({ part }: { part: UIMessage["parts"][number] }) {
     (typeof toolPart.output?.count === "number" ? `${toolPart.output.count} filas` : "") ||
     (typeof toolPart.output?.id === "number" ? `id ${toolPart.output.id}` : "") ||
     (toolPart.output?.deleted ? "borrado" : "") ||
+    (toolPart.output?.updated ? "actualizado" : "") ||
     (toolPart.output?.publishedBy ? `publicado vía ${toolPart.output.publishedBy}` : "");
   const running = toolPart.state === "input-streaming" || toolPart.state === "input-available";
   return (
@@ -517,6 +519,8 @@ function toolLabel(type: string): string {
       return "plan";
     case "odoo_create":
       return "crear";
+    case "odoo_write":
+      return "editar";
     case "odoo_unlink":
       return "borrar";
     case "odoo_publish":
